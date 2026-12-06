@@ -1,0 +1,432 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<title>미니 태양계 시뮬레이터</title>
+<style>
+    /* 캔버스를 창 전체에 꽉 채운다. 실제 픽셀 크기는 input.js의 onResize()가 맞춘다. */
+    html, body { margin: 0; height: 100%; overflow: hidden; background: #000;
+                 font: 13px sans-serif; color: #dde; }
+    #gl-canvas { display: block; width: 100vw; height: 100vh; }
+
+    /* ---- 하나로 묶은 컨트롤 패널 ----
+       position: absolute → 캔버스 위에 떠 있는 오버레이. 문서 흐름에서 빠지므로 캔버스 크기에 영향 없음 */
+    #panel { position: absolute; left: 12px; top: 12px; width: 270px;
+             background: rgba(15, 20, 35, 0.82); border: 1px solid #334; border-radius: 6px;
+             user-select: none; }
+
+    /* 제목 줄 : 접혀도 항상 보임 (제목 + 재생/일시정지 + 접기 버튼) */
+    #panelHeader { display: flex; align-items: center; gap: 6px; padding: 8px 10px; }
+    #panelHeader .title { flex: 1; font-weight: bold; }
+    #panelHeader button { padding: 3px 8px; cursor: pointer; background: #2a3550; color: #fff;
+                          border: 1px solid #456; border-radius: 4px; }
+    #collapseBtn { width: 28px; }
+
+    /* 본문 : max-height와 opacity를 transition으로 바꿔 부드럽게 접고 편다
+       (height: auto는 transition이 안 되므로 max-height를 쓴다) */
+    #panelBody { max-height: calc(100vh - 70px); overflow-y: auto; opacity: 1;
+                 padding: 0 12px 10px 12px;
+                 transition: max-height 0.3s ease, opacity 0.25s ease, padding 0.3s ease; }
+    #panel.collapsed #panelBody { max-height: 0; opacity: 0; overflow: hidden;
+                                  padding-top: 0; padding-bottom: 0; }
+
+    #panelBody button { width: 100%; padding: 5px; cursor: pointer; background: #2a3550; color: #fff;
+                        border: 1px solid #456; border-radius: 4px; }
+    #panelBody .buttons { display: flex; gap: 6px; margin: 4px 0; }
+    #panelBody .buttons button { flex: 1; }
+    #panelBody hr { border: none; border-top: 1px solid #334; margin: 8px 0; }
+    /* 슬라이더 : 좌우 여백을 0으로 해서 눈금 라벨과 트랙 길이를 맞춘다 */
+    #panelBody input[type=range] { width: 100%; margin: 4px 0 0 0; box-sizing: border-box; }
+    .row { display: flex; justify-content: space-between; align-items: center; margin: 2px 0; }
+    .small { color: #89a; font-size: 12px; }
+    .notice { margin-top: 6px; padding: 4px 6px; font-size: 11.5px; line-height: 1.45;
+              color: #f0d890; background: rgba(240, 200, 90, 0.10);
+              border-left: 3px solid #d8b450; border-radius: 3px; }
+    .notice:empty { display: none; }
+
+    /* 슬라이더 눈금 : 라벨 글자 길이가 달라도 위치가 맞도록 절대 위치로 놓는다
+       값 범위 -10 ~ 10 → 0은 정확히 트랙의 50% 지점
+       (손잡이 중심은 0%일 때 왼쪽 끝에서 손잡이 반지름만큼 안쪽이지만, 범위가 대칭이라 50%는 그대로 가운데)
+       translateX(-50%) : 라벨 글자의 가운데를 그 지점에 맞춤 */
+    .ticks { position: relative; height: 16px; color: #89a; font-size: 12px; }
+    .ticks span { position: absolute; top: 0; white-space: nowrap; }
+    .ticks .t-min { left: 0; }
+    .ticks .t-mid { left: 50%; transform: translateX(-50%); }
+    .ticks .t-max { right: 0; }
+
+    /* 선택한 천체 정보 (선택하면 보임) : 자체 제목 줄에 최소화·닫기 버튼 */
+    #infoSection { display: none; }
+    #infoHeader { display: flex; align-items: center; gap: 6px; margin-bottom: 4px; }
+    #infoHeader h3 { flex: 1; margin: 0; font-size: 15px; }
+    #infoHeader button { width: 26px; padding: 2px 0; }
+    /* max-height는 내용(표 약 190~230px)보다 조금만 크게 : 너무 크면 접힐 때 처음 얼마간 변화가 안 보인다 */
+    #infoBody { max-height: 260px; overflow: hidden; opacity: 1;
+                transition: max-height 0.3s ease, opacity 0.25s ease; }
+    #infoSection.collapsed #infoBody { max-height: 0; opacity: 0; }
+    #infoTable { width: 100%; border-collapse: collapse; }
+    #infoTable td { padding: 2px 0; vertical-align: top; }
+    #infoTable td:first-child { color: #89a; width: 45%; }
+
+    #help { color: #89a; font-size: 11px; line-height: 1.6; }
+</style>
+
+<!-- ===================== 정점 셰이더 (일반 렌더링) =====================
+     모든 조명 벡터는 "눈 좌표계"(카메라가 원점, 시선이 -z)에서 계산한다.
+     attribute
+       vPosition : 물체 좌표계의 정점 위치 (x, y, z, 1)
+       vNormal   : 물체 좌표계의 법선 (선을 그릴 때는 상수 (0,1,0))
+     uniform
+       modelViewMatrix  : 물체 좌표 → 눈 좌표 (V · M)
+       projectionMatrix : 눈 좌표 → 클립 좌표
+       normalMatrix     : (MV 왼쪽 위 3×3)^-T, 법선을 눈 좌표로
+       lightPosition    : 광원 위치 (눈 좌표, w=1 → 점 광원)
+       uOrtho           : 직교 투영 여부. 직교 투영은 시선이 모두 평행(-z)이라
+                          "정점 → 눈" 방향이 어디서나 (0,0,1). 원근이면 -pos (점마다 다름)
+     varying
+       fN : 법선 N,  fL : 정점→광원 L,  fE : 정점→눈 E  (모두 눈 좌표, 정규화 전)
+       fObjPos : 모델 변환 "전"의 물체 좌표 (단위 구 위의 점). 표면 무늬 계산용
+
+     ※ 왜 무늬는 회전 전 좌표(fObjPos)로 계산해야 하나
+       무늬는 행성 표면에 "붙어 있어야" 한다. 물체 좌표는 정점과 1:1로 묶여 있어서,
+       모델-뷰 행렬이 자전 R_y(자전각)으로 정점을 돌리면 그 정점의 물체 좌표(=무늬)도 함께 돈다.
+       반대로 회전 "후" 좌표(월드·눈 좌표)로 무늬를 계산하면 같은 공간 위치에는 늘 같은 무늬가 칠해져
+       구가 돌아도 무늬는 제자리에 멈춰 있다. 구는 어느 방향으로 돌려도 모양이 같으므로
+       결국 자전이 전혀 보이지 않는다. (조명은 반대로 태양 방향에 고정되어야 하므로 눈 좌표로 계산)
+       또 물체 좌표는 단위 구라서 행성 크기(S)와 상관없이 같은 무늬가 나온다. -->
+<script id="vertex-shader" type="x-shader/x-vertex">
+attribute vec4 vPosition;
+attribute vec3 vNormal;
+attribute vec2 vTexCoord;     // 텍스처 좌표 (s, t) — 구 메시에서 정점마다 지정 (geometry.js)
+
+uniform mat4 modelViewMatrix;
+uniform mat4 projectionMatrix;
+uniform mat3 normalMatrix;
+uniform vec4 lightPosition;
+uniform bool uOrtho;
+
+varying vec3 fN;
+varying vec3 fL;
+varying vec3 fE;
+varying vec3 fObjPos;
+varying vec2 fTexCoord;       // 래스터화 때 보간되어 단편마다 텍스처 좌표가 된다
+
+void main()
+{
+    fObjPos = vPosition.xyz;                        // 모델 변환 전 좌표 → 무늬가 표면에 붙어서 같이 돈다
+    fTexCoord = vTexCoord;                          // 텍스처 좌표도 정점에 붙어 있으므로 자전과 함께 돈다
+    vec3 pos = (modelViewMatrix * vPosition).xyz;   // 눈 좌표의 정점 위치
+
+    fN = normalMatrix * vNormal;
+    fL = lightPosition.xyz - pos;                   // 점 광원: 정점마다 방향이 다름
+    fE = uOrtho ? vec3(0.0, 0.0, 1.0) : -pos;       // 원근: 눈은 원점 / 직교: 평행 시선
+
+    gl_Position = projectionMatrix * vec4(pos, 1.0);
+}
+</script>
+
+<!-- ===================== 단편 셰이더 (단편별 Blinn-Phong) =====================
+     uniform
+       uColor          : 물체 색 C (발광체·선은 출력 색)
+       ka, kd, ks      : 주변광 / 난반사 / 정반사 계수
+       shininess       : 정반사 지수 α
+       light*          : 광원 세기 Ia, Id, Is
+       uUnlit          : true면 조명 없이 uColor 그대로 (태양 발광, 궤도선, 자전축)
+       uTwoSided       : true면 법선이 눈 반대쪽을 향할 때 뒤집는다 (얇은 고리의 뒷면 조명)
+       uPattern        : 표면 무늬 종류 (0 없음, 1 지구, 2 화성, 3 줄무늬, 4 줄무늬+대적점, 5 약한 얼룩)
+       uColor, uColor2, uColor3 : 무늬에 쓰는 색 3개 (data.js의 pattern.colors)
+     I = ka·Ia·C + kd·Id·C·max(L·N,0) + ks·Is·max(N·H,0)^α,   H = normalize(L+E)
+       C = 무늬가 있으면 surfaceColor(물체 좌표), 없으면 uColor
+
+     무늬 좌표
+       p   = normalize(fObjPos)                : 단위 구 위의 점 (보간되면 길이가 줄어 다시 정규화)
+       위도 lat = asin(p.y)       (-π/2 ~ π/2) : 물체 좌표 y축 = 자전축 → 위도선이 자전 방향과 나란함
+       경도 lon = atan(p.z, p.x)  (-π ~ π)     : ±π에서 값이 끊기므로 경도를 쓰는 식은
+                                                 sin(정수·lon)처럼 주기적이어야 이음새가 안 보인다 -->
+<script id="fragment-shader" type="x-shader/x-fragment">
+#ifdef GL_FRAGMENT_PRECISION_HIGH
+precision highp float;
+#else
+precision mediump float;
+#endif
+
+varying vec3 fN;
+varying vec3 fL;
+varying vec3 fE;
+varying vec3 fObjPos;
+varying vec2 fTexCoord;
+
+// 텍스처 (샘플러가 텍스처 객체에서 색을 꺼내 단편 셰이딩에 적용)
+//  uTexture    : sampler2D. JS에서 텍스처 유닛 번호(0 = gl.TEXTURE0)를 uniform1i로 넘긴다
+//  uUseTexture : 이 천체의 이미지가 로드되었으면 true. 아직이거나 실패하면 절차적 무늬(uPattern)로 대신
+uniform sampler2D uTexture;
+uniform bool      uUseTexture;
+
+uniform int  uPattern;
+uniform vec3 uColor2;
+uniform vec3 uColor3;
+
+// 토성 고리 : 같은 Blinn-Phong 셰이더를 쓰고 이 플래그로 무늬만 바꾼다
+//  uRing         : true면 고리 무늬 (uColor = 밝은 띠, uColor2 = 어두운 띠)
+//  uRingStrength : 무늬 강도 (data.js ring.strength)
+uniform bool  uRing;
+uniform float uRingStrength;
+
+uniform vec3  uColor;
+uniform float ka;
+uniform float kd;
+uniform float ks;
+uniform float shininess;
+
+uniform vec3 lightAmbient;
+uniform vec3 lightDiffuse;
+uniform vec3 lightSpecular;
+
+uniform bool uUnlit;
+uniform bool uTwoSided;
+
+const float PI = 3.14159265;
+
+// 구 위의 얼룩 : 중심 방향 c와의 각거리가 작을수록 1 (dot = cos(각거리))
+//  size가 클수록 작은 얼룩 (0.8 ≈ 반지름 37°, 0.9 ≈ 26°)
+//  wobble : 경계선을 sin 곱으로 흔들어 동그라미 대신 대륙처럼 울퉁불퉁하게
+float blob(vec3 p, vec3 c, float size)
+{
+    float d = dot(p, normalize(c));
+    float wobble = 0.06 * sin(9.0 * p.x + 3.0 * p.y) * sin(7.0 * p.z - 2.0 * p.y);
+    return smoothstep(size - 0.03, size + 0.03, d + wobble);
+}
+
+// 간단한 매끈한 잡음 (-1 ~ 1). p는 단위 구 위의 점이라 경도 이음새가 없다
+float noise3(vec3 p)
+{
+    return sin(5.1 * p.x + 1.3) * sin(6.3 * p.y + 0.7) * sin(4.7 * p.z + 2.1);
+}
+
+// 극지방 : |y| = sin(위도). 0.86이면 위도 약 60° 이상
+float polarCap(vec3 p, float start)
+{
+    return smoothstep(start, start + 0.03, abs(p.y));
+}
+
+// 행성 표면 색 (조명 전 반사율 C)
+vec3 surfaceColor(vec3 p)
+{
+    float lat = asin(clamp(p.y, -1.0, 1.0));
+    float lon = atan(p.z, p.x);
+
+    if (uPattern == 1) {                 // ---- 지구 : 바다(uColor) + 대륙 4개(uColor2) + 극지방 흰색(uColor3)
+        float land = max(max(blob(p, vec3( 1.0,  0.3,  0.2), 0.80),
+                             blob(p, vec3(-0.6,  0.25, 0.8), 0.84)),
+                         max(blob(p, vec3(-0.3, -0.45,-0.9), 0.82),
+                             blob(p, vec3( 0.5, -0.5, -0.6), 0.88)));
+        vec3 c = mix(uColor, uColor2, land);
+        return mix(c, uColor3, polarCap(p, 0.86));
+    }
+    if (uPattern == 2) {                 // ---- 화성 : 붉은 바탕 + 어두운 반점(uColor2) + 극관(uColor3)
+        float dark = max(max(blob(p, vec3( 0.9,  0.1,  0.4), 0.90),
+                             blob(p, vec3(-0.5, -0.2,  0.8), 0.92)),
+                         max(blob(p, vec3(-0.7,  0.3, -0.6), 0.91),
+                             blob(p, vec3( 0.2, -0.3, -0.9), 0.93)));
+        vec3 c = mix(uColor, uColor2, 0.8 * dark);
+        return mix(c, uColor3, polarCap(p, 0.92));
+    }
+    if (uPattern == 3 || uPattern == 4) { // ---- 목성·토성 : 위도를 따라 가로 줄무늬
+        //  sin(위도 × 주파수)로 띠를 만들고, sin(3·경도)로 띠 경계를 살짝 물결치게 (정수배라 이음새 없음)
+        float freq = (uPattern == 4) ? 14.0 : 10.0;
+        float t = sin(lat * freq + 0.25 * sin(3.0 * lon));
+        float band = smoothstep(-0.25, 0.25, t);
+        vec3 c = mix(uColor, uColor2, (uPattern == 4) ? 0.85 * band : 0.6 * band);
+
+        if (uPattern == 4) {             // 목성 대적점 : 남위 약 20°의 타원
+            float lon0 = 1.0, lat0 = -0.35;
+            float dlon = mod(lon - lon0 + PI, 2.0 * PI) - PI;   // 경도 차이를 -π~π로 (이음새 처리)
+            float e = (dlon / 0.32) * (dlon / 0.32) + ((lat - lat0) / 0.14) * ((lat - lat0) / 0.14);
+            c = mix(c, uColor3, 1.0 - smoothstep(0.7, 1.0, e));
+        }
+        return c;
+    }
+    if (uPattern == 5) {                 // ---- 나머지 : 약한 얼룩
+        float n = noise3(p * 1.5);
+        return mix(uColor, uColor2, 0.7 * smoothstep(-0.3, 0.6, n));
+    }
+    return uColor;                       // 무늬 없음
+}
+
+// ---------------------------------------------------------------------
+// 토성 고리 무늬
+//  q = fObjPos : 고리 메시의 물체 좌표 (xz 평면, 토성 반지름 1 기준. 정규화하면 안 됨)
+//  r = length(q.xz)        : 중심으로부터 거리 1.3 ~ 2.3  → 동심원 띠
+//  θ = atan(q.z, q.x)      : -π ~ π, ±π(=±180°)에서 값이 -π ↔ π로 뚝 끊긴다
+//      θ를 그대로 쓰면 (예: 밝기 = θ) 그 경계선에서 색이 갑자기 바뀌어 이음새가 보인다.
+//      sin(정수 × θ)는 θ = -π와 θ = π에서 같은 값이므로(주기 2π의 정수 분의 1) 이음새가 없다.
+//      → 아래에서 θ는 반드시 sin(3θ), sin(7θ ...) 안에서만 쓴다.
+//  무늬도 물체 좌표로 계산하므로 고리 회전 R_y(고리각)과 함께 돈다 → 회전이 눈에 보인다.
+// ---------------------------------------------------------------------
+vec3 ringColor(vec3 q)
+{
+    float r     = length(q.xz);
+    float theta = atan(q.z, q.x);
+
+    // 1) 동심원 띠 : 반지름에 대한 sin 두 개를 섞어 굵고 가는 띠
+    float bands = 0.5 + 0.5 * (0.6 * sin(r * 38.0) + 0.4 * sin(r * 97.0 + 1.0));
+    vec3 c = mix(uColor, uColor2, uRingStrength * bands);
+
+    // 2) 카시니 간극 : r = 1.95 근처의 어두운 틈 (폭 약 ±0.04)
+    float gap = 1.0 - smoothstep(0.025, 0.045, abs(r - 1.95));
+    c = mix(c, c * 0.12, gap);
+
+    // 3) 각도에 따른 약한 밝기 변화 (회전이 눈에 보이도록) : θ는 sin(정수·θ) 안에서만
+    float ang = 0.6 * sin(3.0 * theta) + 0.4 * sin(7.0 * theta + r * 6.0);
+    c *= 1.0 + 0.18 * uRingStrength * ang;
+
+    // 4) 안쪽·바깥쪽 가장자리를 살짝 어둡게 (경계가 칼같이 끊겨 보이지 않게)
+    float edge = smoothstep(1.3, 1.36, r) * (1.0 - smoothstep(2.22, 2.3, r));
+    return c * (0.55 + 0.45 * edge);
+}
+
+void main()
+{
+    if (uUnlit) {
+        // 태양 : 조명 없이 텍스처 색 그대로 (텍스처가 없으면 uColor)
+        //  궤도선·자전축·멀리서 본 점은 uUseTexture = false 라 uColor 한 색
+        vec3 c = uUseTexture ? texture2D(uTexture, fTexCoord).rgb * 1.1 : uColor;
+        gl_FragColor = vec4(c, 1.0);
+        return;
+    }
+
+    // 표면 색(반사율) C
+    //  1순위 텍스처 : texture2D(샘플러, 보간된 텍스처 좌표) → 텍셀 색
+    //  2순위 절차적 무늬 : 텍스처가 아직 로드되지 않았거나 실패했을 때 (예: file://로 열어 이미지가 막힘)
+    //  고리는 평면이라 fObjPos를 정규화하지 않는다 (정규화하면 r이 항상 1이 됨)
+    vec3 albedo;
+    if (uRing)              albedo = ringColor(fObjPos);
+    else if (uUseTexture)   albedo = texture2D(uTexture, fTexCoord).rgb;
+    else if (uPattern > 0)  albedo = surfaceColor(normalize(fObjPos));
+    else                    albedo = uColor;
+    //  ↓ 아래에서 albedo에 주변광·확산광을 곱한다 = 텍스처 색과 조명 색의 변조(modulate)
+    //    (gl_FragColor = color * texture2D(...) 와 같은 방식. 밤쪽은 텍스처도 어두워진다)
+
+    vec3 N = normalize(fN);
+    vec3 L = normalize(fL);
+    vec3 E = normalize(fE);
+    // 양면 조명 : 고리 법선은 모두 +y라 아래에서 보면 N·E < 0 → 법선을 눈 쪽으로 뒤집는다.
+    //  gl_FrontFacing(삼각형 감는 방향 기준) 대신 N·E로 판단 → 메시의 정점 순서와 상관없이 동작
+    if (uTwoSided && dot(N, E) < 0.0) N = -N;
+    vec3 H = normalize(L + E);
+
+    float LdotN = max(dot(L, N), 0.0);
+    float NdotH = max(dot(N, H), 0.0);
+
+    vec3 ambient  = ka * lightAmbient * albedo;
+    vec3 diffuse  = kd * lightDiffuse * albedo * LdotN;
+    vec3 specular = ks * lightSpecular * pow(NdotH, shininess);
+    if (dot(L, N) < 0.0) specular = vec3(0.0);
+
+    gl_FragColor = vec4(ambient + diffuse + specular, 1.0);
+}
+</script>
+
+<!-- ===================== picking 셰이더 =====================
+     off-screen 프레임버퍼에 천체마다 고유 색(ID)을 칠한다.
+     조명·보간 없이 uPickColor 하나만 출력해야 readPixels로 읽은 값이 ID와 정확히 일치한다.
+       uPickColor = (ID/255, 0, 0, 1) → 읽은 픽셀의 R 값이 곧 ID (0 = 배경) -->
+<script id="pick-vertex-shader" type="x-shader/x-vertex">
+attribute vec4 vPosition;
+uniform mat4 modelViewMatrix;
+uniform mat4 projectionMatrix;
+
+void main()
+{
+    gl_Position = projectionMatrix * modelViewMatrix * vPosition;
+}
+</script>
+
+<script id="pick-fragment-shader" type="x-shader/x-fragment">
+precision mediump float;
+uniform vec4 uPickColor;
+
+void main()
+{
+    gl_FragColor = uPickColor;
+}
+</script>
+
+<!-- Common 파일 (MV.js는 구버전: 스케일 행렬은 scalem, mult(행렬, 벡터)는 지원 안 함) -->
+<script type="text/javascript" src="Common/webgl-utils.js"></script>
+<script type="text/javascript" src="Common/initShaders.js"></script>
+<script type="text/javascript" src="Common/MV.js"></script>
+
+<!-- 프로젝트 파일 -->
+<script type="text/javascript" src="data.js"></script>
+<script type="text/javascript" src="geometry.js"></script>
+<script type="text/javascript" src="camera.js"></script>
+<script type="text/javascript" src="input.js"></script>
+<script type="text/javascript" src="solar.js"></script>
+</head>
+
+<body>
+<canvas id="gl-canvas">
+    이 브라우저는 HTML5 canvas를 지원하지 않습니다.
+</canvas>
+
+<!-- ===== 컨트롤 패널 (모든 UI를 하나로) ===== -->
+<div id="panel">
+    <!-- 제목 줄 : 접혀도 남는다 -->
+    <div id="panelHeader">
+        <span class="title">미니 태양계</span>
+        <button id="playBtn">일시정지</button>
+        <button id="collapseBtn" title="패널 접기/펴기 (H)">─</button>
+    </div>
+
+    <!-- 본문 : 접히는 부분 -->
+    <div id="panelBody">
+        <!-- 시간 -->
+        <div class="row"><span>속도</span><span id="speedValue">1.0배 · 1초 = 4.0일</span></div>
+        <input id="speedSlider" type="range" min="-10" max="10" step="0.1" value="1">
+        <div class="ticks">
+            <span class="t-min">-10 (역재생)</span>
+            <span class="t-mid">0</span>
+            <span class="t-max">10</span>
+        </div>
+        <div class="row" style="margin-top:6px"><span>경과 일수</span><span id="elapsed">0일</span></div>
+        <!-- 자전 표시 배율 안내 : 문구는 input.js가 data.js의 SPIN_DISPLAY_SCALE로 채운다 -->
+        <div id="spinNotice" class="notice"></div>
+        <!-- 크기·거리 비율 안내 : 모드에 따라 input.js가 문구를 바꾼다 -->
+        <div id="scaleNotice" class="notice"></div>
+
+        <hr>
+        <!-- 표시 옵션 -->
+        <label class="row small"><span>압축 비율로 보기 (크기·거리)</span><input id="compressCheck" type="checkbox"></label>
+        <label class="row small"><span>궤도선 표시</span><input id="orbitCheck" type="checkbox" checked></label>
+        <label class="row small"><span>작은 천체를 점으로 표시</span><input id="minSizeCheck" type="checkbox" checked></label>
+        <label class="row small"><span>자전축 표시</span><input id="axisCheck" type="checkbox" checked></label>
+        <div class="buttons">
+            <button id="trackBtn">추적: 켜짐</button>
+            <button id="projBtn">원근 투영</button>
+        </div>
+
+        <!-- 선택한 천체 정보 (선택하면 보임) -->
+        <div id="infoSection">
+            <hr>
+            <div id="infoHeader">
+                <h3 id="infoName"></h3>
+                <button id="infoCollapseBtn" title="정보 접기/펴기">─</button>
+                <button id="infoCloseBtn" title="정보 닫기">✕</button>
+            </div>
+            <div id="infoBody">
+                <table id="infoTable"></table>
+            </div>
+        </div>
+
+        <hr>
+        <div id="help">
+            왼쪽 드래그: 회전 · 오른쪽/Shift 드래그: 이동<br>
+            휠: 확대/축소 · 더블클릭 / R: 시점 초기화<br>
+            클릭: 천체 선택 · 1~8: 행성 · 0 / Esc: 전체 보기<br>
+            Space: 일시정지 · T: 추적 · P: 투영 · H: 패널 접기<br>
+            텍스처: Solar System Scope (CC BY 4.0)
+        </div>
+    </div>
+</div>
+</body>
+</html>
